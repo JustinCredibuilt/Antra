@@ -473,6 +473,93 @@ func (a *App) SetSpotifyToken(token string) string {
 	return `{"success": true, "message": "` + strings.TrimSpace(output) + `"}`
 }
 
+// ── Spotify Playlist Sync ─────────────────────────────────────────────────────
+
+// GetSyncStatus returns the current sync schedule state as a JSON string.
+func (a *App) GetSyncStatus() string {
+	output, err := a.runPythonCommand([]string{"sync", "status", "--json"})
+	if err != nil {
+		return `{"enabled":false,"has_credentials":false,"error":"` +
+			strings.ReplaceAll(strings.TrimSpace(err.Error()), `"`, `'`) + `"}`
+	}
+	// Extract the first valid JSON line from output (skip any log noise)
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) > 0 && json.Valid([]byte(line)) {
+			return line
+		}
+	}
+	return strings.TrimSpace(output)
+}
+
+// SetSyncToken stores a Spotify access token for token-only sync auth.
+func (a *App) SetSyncToken(token string) string {
+	_, err := a.runPythonCommand([]string{"sync", "set-token", token})
+	if err != nil {
+		return `{"success":false,"error":"` +
+			strings.ReplaceAll(strings.TrimSpace(err.Error()), `"`, `'`) + `"}`
+	}
+	return `{"success":true}`
+}
+
+// SetSyncCookie stores the Spotify sp_dc cookie for long-lived sync auth.
+func (a *App) SetSyncCookie(spDc string) string {
+	_, err := a.runPythonCommand([]string{"sync", "set-cookie", spDc})
+	if err != nil {
+		return `{"success":false,"error":"` +
+			strings.ReplaceAll(strings.TrimSpace(err.Error()), `"`, `'`) + `"}`
+	}
+	return `{"success":true}`
+}
+
+// EnableSync turns on the 24-hour recurring sync schedule.
+func (a *App) EnableSync() string {
+	_, err := a.runPythonCommand([]string{"sync", "enable"})
+	if err != nil {
+		return `{"success":false,"error":"` +
+			strings.ReplaceAll(strings.TrimSpace(err.Error()), `"`, `'`) + `"}`
+	}
+	return `{"success":true}`
+}
+
+// DisableSync turns off the recurring sync schedule without removing credentials.
+func (a *App) DisableSync() string {
+	_, err := a.runPythonCommand([]string{"sync", "disable"})
+	if err != nil {
+		return `{"success":false,"error":"` +
+			strings.ReplaceAll(strings.TrimSpace(err.Error()), `"`, `'`) + `"}`
+	}
+	return `{"success":true}`
+}
+
+// RunSyncNow triggers a full Spotify library sync immediately and returns the result JSON.
+func (a *App) RunSyncNow() string {
+	cfg := a.GetConfig()
+	args := []string{"sync", "run", "--json"}
+	if cfg.DownloadPath != "" {
+		args = append(args, "--output", cfg.DownloadPath)
+	}
+	output, err := a.runPythonCommand(args)
+	if err != nil {
+		// Python may have written JSON to stdout even on exit-code 1
+		for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+			line = strings.TrimSpace(line)
+			if len(line) > 0 && json.Valid([]byte(line)) {
+				return line
+			}
+		}
+		return `{"error":"` +
+			strings.ReplaceAll(strings.TrimSpace(err.Error()), `"`, `'`) + `"}`
+	}
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) > 0 && json.Valid([]byte(line)) {
+			return line
+		}
+	}
+	return `{"status":"completed"}`
+}
+
 func (a *App) resolveBackendCommand(playlists []string) (string, []string, string, []string, error) {
 	if bundledBackend, err := ensureBundledBackend(); err == nil {
 		args := append([]string{}, playlists...)

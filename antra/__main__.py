@@ -35,6 +35,7 @@ from antra.utils.library_maintenance import (
 from antra.utils.logging_setup import setup_logging
 from antra.utils.runtime import ensure_runtime_environment
 from antra.cli.spotify_cli import setup_spotify_cli, handle_spotify_cli
+from antra.cli.sync_cli import setup_sync_cli, handle_sync_cli
 
 logger = logging.getLogger(__name__)
 
@@ -505,7 +506,7 @@ def main(argv=None):
 
     # Detect subcommand mode early so that bare Spotify URLs are never
     # mistaken for an invalid subcommand by argparse.
-    _KNOWN_COMMANDS = {"spotify"}
+    _KNOWN_COMMANDS = {"spotify", "sync"}
     first_positional = next((a for a in argv if not a.startswith("-")), None)
     is_subcommand_mode = first_positional in _KNOWN_COMMANDS
 
@@ -516,6 +517,7 @@ def main(argv=None):
     if is_subcommand_mode:
         subparsers = parser.add_subparsers(dest="command")
         setup_spotify_cli(subparsers)
+        setup_sync_cli(subparsers)
     else:
         # Direct URL / playlist mode — no subcommand routing needed.
         parser.set_defaults(command=None)
@@ -558,6 +560,10 @@ def main(argv=None):
 
     if args.command == "spotify":
         handle_spotify_cli(args, cfg)
+        sys.exit(0)
+
+    if args.command == "sync":
+        handle_sync_cli(args)
         sys.exit(0)
 
     if args.inspect_file:

@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { GetConfig, SaveConfig, PickDirectory, StartDownload, CancelDownload, GetHistory, AddHistory, ClearHistory } from '../wailsjs/go/main/App.js';
   import { ScanFolder, AnalyzeAudio, PickAnalyzerFiles, WriteFile } from '../wailsjs/go/main/App.js';
+  import { GetSyncStatus, SetSyncToken, SetSyncCookie, EnableSync, DisableSync, RunSyncNow } from '../wailsjs/go/main/App.js';
   import { EventsOn } from '../wailsjs/runtime/runtime.js';
   import type { main } from '../wailsjs/go/models';
 
@@ -69,6 +70,31 @@
 
     // Listen to backend events
     EventsOn("backend-event", handleEvent);
+
+    // Load Spotify sync status and listen for background sync events
+    loadSyncStatus();
+    EventsOn("sync-event", (payload: any) => {
+      if (payload.type === 'sync_started') {
+        syncRunning = true;
+        syncMessage = 'Background sync running...';
+        syncMessageType = 'info';
+      } else if (payload.type === 'sync_completed') {
+        syncRunning = false;
+        const r = payload.result || {};
+        const dl = r.downloaded ?? 0;
+        const sk = r.skipped ?? 0;
+        const fa = r.failed ?? 0;
+        const pl = r.playlists_synced ?? 0;
+        syncMessage = `Auto-sync complete — ${pl} playlist(s): ${dl} added, ${sk} already in library, ${fa} failed.`;
+        syncMessageType = 'success';
+        loadSyncStatus();
+      } else if (payload.type === 'sync_failed') {
+        syncRunning = false;
+        syncMessage = `Auto-sync failed: ${payload.message}`;
+        syncMessageType = 'error';
+        loadSyncStatus();
+      }
+    });
   });
 
   function updateAutoScrollState() {
@@ -605,6 +631,153 @@
     showSettings = false;
   }
 
+  // ── Spotify Sync ──────────────────────────────────────────────────────────
+
+  interface SyncStatus {
+    enabled: boolean;
+    has_credentials: boolean;
+    interval_hours: number;
+    last_sync_at: string | null;
+    next_sync_at: string | null;
+    is_running: boolean;
+    last_result?: {
+      downloaded: number;
+      skipped: number;
+      failed: number;
+      total: number;
+      playlists_synced: number;
+    };
+    error?: string;
+  }
+
+  let syncStatus: SyncStatus = {
+    enabled: false,
+    has_credentials: false,
+    interval_hours: 24,
+    last_sync_at: null,
+    next_sync_at: null,
+    is_running: false,
+  };
+
+  let syncTokenInput = '';
+  let syncCookieInput = '';
+  let syncAuthMode: 'token' | 'cookie' = 'token';
+  let syncSaving = false;
+  let syncRunning = false;
+  let syncMessage = '';
+  let syncMessageType: 'success' | 'error' | 'info' = 'info';
+
+  async function loadSyncStatus() {
+    try {
+      const raw = await GetSyncStatus();
+      syncStatus = JSON.parse(raw);
+    } catch (e) {
+      console.error('Failed to load sync status', e);
+    }
+  }
+
+  async function saveSyncCredentials() {
+    const value = syncAuthMode === 'token' ? syncTokenInput.trim() : syncCookieInput.trim();
+    if (!value) {
+      syncMessage = syncAuthMode === 'token'
+        ? 'Paste your Spotify access token first.'
+        : 'Paste your sp_dc cookie value first.';
+      syncMessageType = 'error';
+      return;
+    }
+
+    syncSaving = true;
+    syncMessage = '';
+    try {
+      let result: string;
+      if (syncAuthMode === 'token') {
+        result = await SetSyncToken(value);
+      } else {
+        result = await SetSyncCookie(value);
+      }
+      const parsed = JSON.parse(result);
+      if (parsed.success) {
+        syncMessage = 'Credentials saved successfully.';
+        syncMessageType = 'success';
+        syncTokenInput = '';
+        syncCookieInput = '';
+        await loadSyncStatus();
+      } else {
+        syncMessage = parsed.error || 'Failed to save credentials.';
+        syncMessageType = 'error';
+      }
+    } catch (e: any) {
+      syncMessage = String(e);
+      syncMessageType = 'error';
+    } finally {
+      syncSaving = false;
+    }
+  }
+
+  async function toggleSync() {
+    syncSaving = true;
+    syncMessage = '';
+    try {
+      let result: string;
+      if (syncStatus.enabled) {
+        result = await DisableSync();
+      } else {
+        result = await EnableSync();
+      }
+      const parsed = JSON.parse(result);
+      if (!parsed.success && parsed.error) {
+        syncMessage = parsed.error;
+        syncMessageType = 'error';
+      } else {
+        syncMessage = syncStatus.enabled ? 'Sync disabled.' : 'Sync enabled — runs every 24 hours.';
+        syncMessageType = 'success';
+      }
+      await loadSyncStatus();
+    } catch (e: any) {
+      syncMessage = String(e);
+      syncMessageType = 'error';
+    } finally {
+      syncSaving = false;
+    }
+  }
+
+  async function runSyncNow() {
+    if (syncRunning) return;
+    syncRunning = true;
+    syncMessage = 'Syncing your Spotify playlists...';
+    syncMessageType = 'info';
+    try {
+      const raw = await RunSyncNow();
+      const result = JSON.parse(raw);
+      if (result.error) {
+        syncMessage = `Sync failed: ${result.error}`;
+        syncMessageType = 'error';
+      } else {
+        const dl = result.downloaded ?? 0;
+        const sk = result.skipped ?? 0;
+        const fa = result.failed ?? 0;
+        const pl = result.playlists_synced ?? 0;
+        syncMessage = `Sync complete — ${pl} playlist(s): ${dl} added, ${sk} already in library, ${fa} failed.`;
+        syncMessageType = 'success';
+      }
+      await loadSyncStatus();
+    } catch (e: any) {
+      syncMessage = `Sync error: ${e}`;
+      syncMessageType = 'error';
+    } finally {
+      syncRunning = false;
+    }
+  }
+
+  function formatSyncTime(iso: string | null): string {
+    if (!iso) return 'Never';
+    try {
+      return new Date(iso).toLocaleString();
+    } catch {
+      return iso;
+    }
+  }
+
 </script>
 
 {#if isLoading}
@@ -768,7 +941,7 @@
 
 {#if showSettings}
 <div class="modal-overlay" on:click={() => showSettings = false}>
-  <div class="modal-content" on:click|stopPropagation>
+  <div class="modal-content" on:click|stopPropagation style="max-height: 90vh; overflow-y: auto;">
     <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(0,255,204,0.2); padding-bottom: 16px; margin-bottom: 16px;">
       <h3 style="margin:0; color:var(--accent-color);">⚙️ Settings</h3>
       <button on:click={() => showSettings = false} style="padding: 4px 8px; font-size: 12px;">Close</button>
@@ -828,6 +1001,135 @@
         {/if}
       </div>
 
+    </div>
+
+      <!-- ── Spotify Playlist Sync ── -->
+      <div class="field" style="border-top: 1px solid rgba(255,255,255,0.05); padding-top: 16px;">
+        <label style="font-size: 13px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px;">
+          <span style="color: #1DB954; font-size: 15px;">♫</span>
+          Spotify Playlist Sync
+          {#if syncStatus.is_running || syncRunning}
+            <span class="sync-pulse" title="Sync running..."></span>
+          {:else if syncStatus.enabled}
+            <span style="font-size: 10px; color: #4ade80; letter-spacing: 0.05em; background: rgba(74,222,128,0.1); padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(74,222,128,0.3);">ACTIVE</span>
+          {/if}
+        </label>
+        <p style="font-size: 11px; color: #555; margin: 0 0 12px;">
+          Automatically sync all your saved Spotify playlists every 24 hours.
+          Auth is token-only — no browser login required.
+        </p>
+
+        <!-- Auth input -->
+        {#if !syncStatus.has_credentials}
+          <div style="background: rgba(0,255,204,0.03); border: 1px solid rgba(0,255,204,0.1); border-radius: 6px; padding: 14px; margin-bottom: 12px;">
+            <div style="display: flex; gap: 8px; margin-bottom: 10px;">
+              <button
+                class="sync-tab"
+                class:sync-tab-active={syncAuthMode === 'token'}
+                on:click={() => syncAuthMode = 'token'}
+                style="flex: 1; font-size: 12px; padding: 5px 0;"
+              >Access Token</button>
+              <button
+                class="sync-tab"
+                class:sync-tab-active={syncAuthMode === 'cookie'}
+                on:click={() => syncAuthMode = 'cookie'}
+                style="flex: 1; font-size: 12px; padding: 5px 0;"
+              >sp_dc Cookie</button>
+            </div>
+
+            {#if syncAuthMode === 'token'}
+              <p style="font-size: 11px; color: #555; margin: 0 0 8px;">
+                Open Spotify in your browser → F12 → Network tab → search <code style="color: var(--accent-color); font-size: 10px;">get_access_token</code> → copy <code style="color: var(--accent-color); font-size: 10px;">accessToken</code>.
+              </p>
+              <input
+                type="password"
+                placeholder="Paste your Spotify accessToken here..."
+                bind:value={syncTokenInput}
+                style="width: 100%; box-sizing: border-box; font-size: 12px;"
+              />
+            {:else}
+              <p style="font-size: 11px; color: #555; margin: 0 0 8px;">
+                Open Spotify in your browser → F12 → Application → Cookies → <code style="color: var(--accent-color); font-size: 10px;">open.spotify.com</code> → copy the <code style="color: var(--accent-color); font-size: 10px;">sp_dc</code> value.
+                Long-lived — recommended for recurring sync.
+              </p>
+              <input
+                type="password"
+                placeholder="Paste your sp_dc cookie value here..."
+                bind:value={syncCookieInput}
+                style="width: 100%; box-sizing: border-box; font-size: 12px;"
+              />
+            {/if}
+
+            <button
+              on:click={saveSyncCredentials}
+              disabled={syncSaving}
+              style="margin-top: 10px; width: 100%; font-size: 12px;"
+            >{syncSaving ? 'Saving...' : 'Save Credentials'}</button>
+          </div>
+        {:else}
+          <!-- Credentials present — show status row -->
+          <div style="background: rgba(74,222,128,0.05); border: 1px solid rgba(74,222,128,0.2); border-radius: 6px; padding: 10px 14px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 12px; color: #4ade80;">✓ Credentials stored (token-only auth)</span>
+            <button
+              on:click={() => { syncTokenInput = ''; syncCookieInput = ''; syncStatus.has_credentials = false; }}
+              style="font-size: 11px; padding: 3px 8px; background: transparent; border-color: rgba(255,255,255,0.1); color: #666;"
+            >Replace</button>
+          </div>
+
+          <!-- Enable / disable toggle -->
+          <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
+            <label class="sync-toggle">
+              <input
+                type="checkbox"
+                checked={syncStatus.enabled}
+                on:change={toggleSync}
+                disabled={syncSaving}
+              />
+              <span class="sync-toggle-slider"></span>
+            </label>
+            <span style="font-size: 13px; color: {syncStatus.enabled ? '#4ade80' : '#666'};">
+              {syncStatus.enabled ? `Auto-sync every ${syncStatus.interval_hours}h` : 'Auto-sync disabled'}
+            </span>
+          </div>
+
+          <!-- Status details -->
+          <div style="font-size: 11px; color: #555; display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px;">
+            <div>Last sync: <span style="color: #94a3b8;">{formatSyncTime(syncStatus.last_sync_at)}</span></div>
+            {#if syncStatus.enabled}
+              <div>Next sync: <span style="color: #94a3b8;">{formatSyncTime(syncStatus.next_sync_at)}</span></div>
+            {/if}
+            {#if syncStatus.last_result?.playlists_synced}
+              {@const r = syncStatus.last_result}
+              <div style="margin-top: 2px;">
+                Last result:
+                <span style="color: #4ade80;">{r.downloaded} added</span> ·
+                <span style="color: #facc15;">{r.skipped} in library</span> ·
+                <span style="color: {r.failed > 0 ? 'var(--error-color)' : '#94a3b8'};">{r.failed} failed</span>
+                <span style="color: #555;"> ({r.playlists_synced} playlists)</span>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Sync now button -->
+          <button
+            on:click={runSyncNow}
+            disabled={syncRunning || syncStatus.is_running}
+            style="width: 100%; font-size: 12px; background: rgba(29,185,84,0.1); border-color: rgba(29,185,84,0.3); color: #1DB954;"
+          >
+            {syncRunning || syncStatus.is_running ? '⟳ Syncing...' : '↻ Sync Now'}
+          </button>
+        {/if}
+
+        <!-- Feedback message -->
+        {#if syncMessage}
+          <div style="margin-top: 10px; font-size: 11px; padding: 8px 10px; border-radius: 4px;
+            color: {syncMessageType === 'success' ? '#4ade80' : syncMessageType === 'error' ? 'var(--error-color)' : '#94a3b8'};
+            background: {syncMessageType === 'success' ? 'rgba(74,222,128,0.07)' : syncMessageType === 'error' ? 'rgba(255,100,100,0.07)' : 'rgba(148,163,184,0.07)'};
+            border: 1px solid {syncMessageType === 'success' ? 'rgba(74,222,128,0.2)' : syncMessageType === 'error' ? 'rgba(255,100,100,0.2)' : 'rgba(148,163,184,0.2)'};">
+            {syncMessage}
+          </div>
+        {/if}
+      </div>
     </div>
 
     <button on:click={saveSettings} style="margin-top: 24px; width: 100%;">Save Settings</button>
@@ -1458,5 +1760,76 @@
     background: rgba(0,255,204,0.1);
     border-color: rgba(0,255,204,0.3);
     color: var(--accent-color);
+  }
+
+  /* ── Spotify Sync ─────────────────────────────────────────────────────── */
+
+  /* Auth mode tab buttons */
+  .sync-tab {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 4px;
+    color: #666;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .sync-tab:hover { background: rgba(255,255,255,0.08); color: #999; }
+  .sync-tab-active {
+    background: rgba(29,185,84,0.12);
+    border-color: rgba(29,185,84,0.4);
+    color: #1DB954;
+  }
+
+  /* Toggle switch */
+  .sync-toggle {
+    position: relative;
+    display: inline-block;
+    width: 40px;
+    height: 22px;
+    flex-shrink: 0;
+  }
+  .sync-toggle input { opacity: 0; width: 0; height: 0; }
+  .sync-toggle-slider {
+    position: absolute;
+    inset: 0;
+    background: rgba(255,255,255,0.08);
+    border-radius: 22px;
+    border: 1px solid rgba(255,255,255,0.12);
+    cursor: pointer;
+    transition: background 0.2s, border-color 0.2s;
+  }
+  .sync-toggle-slider::before {
+    content: '';
+    position: absolute;
+    left: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 14px;
+    height: 14px;
+    background: #555;
+    border-radius: 50%;
+    transition: left 0.2s, background 0.2s;
+  }
+  .sync-toggle input:checked + .sync-toggle-slider {
+    background: rgba(29,185,84,0.25);
+    border-color: rgba(29,185,84,0.5);
+  }
+  .sync-toggle input:checked + .sync-toggle-slider::before {
+    left: calc(100% - 17px);
+    background: #1DB954;
+  }
+
+  /* Running pulse indicator */
+  .sync-pulse {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #1DB954;
+    animation: syncPulse 1.2s ease-in-out infinite;
+  }
+  @keyframes syncPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%       { opacity: 0.4; transform: scale(0.8); }
   }
 </style>
